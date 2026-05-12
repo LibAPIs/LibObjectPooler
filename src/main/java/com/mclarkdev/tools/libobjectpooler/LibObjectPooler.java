@@ -10,6 +10,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * A generic object pool capable of managing and expiring old objects.
  * 
  * @param <T> the object type to pool
+ * 
+ * @author Matthew R. Clark (MClarkDev.com, 2021-2026)
  */
 public class LibObjectPooler<T> {
 

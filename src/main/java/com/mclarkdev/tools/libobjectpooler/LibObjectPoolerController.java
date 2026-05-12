@@ -4,6 +4,8 @@ package com.mclarkdev.tools.libobjectpooler;
  * LibObjectPooler // LibObjectPoolerController
  * 
  * @param <T> the object type to pool
+ * 
+ * @author Matthew R. Clark (MClarkDev.com, 2021-2026)
  */
 public interface LibObjectPoolerController<T> {
 

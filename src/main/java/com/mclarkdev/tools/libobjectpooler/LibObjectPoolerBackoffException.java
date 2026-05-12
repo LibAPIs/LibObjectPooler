@@ -2,6 +2,8 @@ package com.mclarkdev.tools.libobjectpooler;
 
 /**
  * LibObjectPooler // LibObjectPoolerBackoffException
+ * 
+ * @author Matthew R. Clark (MClarkDev.com, 2021-2026)
  */
 public class LibObjectPoolerBackoffException extends Exception {
 
