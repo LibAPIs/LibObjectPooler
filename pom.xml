@@ -10,7 +10,7 @@
 
 	<groupId>com.mclarkdev.tools</groupId>
 	<artifactId>libobjectpooler</artifactId>
-	<version>1.7.0</version>
+	<version>1.7.1-SNAPSHOT</version>
 	<packaging>jar</packaging>
 
 	<name>libobjectpooler</name>
@@ -48,6 +48,10 @@
 			<id>gitea</id>
 			<url>https://git.mclarkdev.com/api/packages/LibAPIs/maven</url>
 		</repository>
+		<snapshotRepository>
+			<id>gitea</id>
+			<url>https://git.mclarkdev.com/api/packages/LibAPIs/maven</url>
+		</snapshotRepository>
 	</distributionManagement>
 
 	<properties>
