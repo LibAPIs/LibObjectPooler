@@ -1,8 +1,11 @@
 package com.mclarkdev.tools.libobjectpooler;
 
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * LibObjectPooler // LibObjectPooler
@@ -15,7 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class LibObjectPooler<T> {
 
-	private LibObjectPoolerController<T> controller;
+	private final LibObjectPoolerController<T> controller;
 
 	private Timer expireTimer = new Timer();
 
@@ -30,9 +33,10 @@ public class LibObjectPooler<T> {
 	private long maxLockCount = 0;
 	private long maxLockTime = 0;
 
-	private int backoffCount = 0;
+	private int creating;
 
-	private ConcurrentHashMap<T, LibObjectPoolerLock> objectPool;
+	// Guard pool membership, locks and reservations with the pool monitor.
+	private final Map<T, LibObjectPoolerLock> objectPool = new IdentityHashMap<>();
 
 	/**
 	 * Construct a new generic object pool.
@@ -51,8 +55,6 @@ public class LibObjectPooler<T> {
 		this.controller = controller;
 		this.maxPoolSize = maxPoolSize;
 
-		objectPool = new ConcurrentHashMap<T, LibObjectPoolerLock>();
-
 		expireTimer.scheduleAtFixedRate(new TimerTask() {
 
 			@Override
@@ -64,84 +66,120 @@ public class LibObjectPooler<T> {
 	}
 
 	/**
-	 * Lock and get an object.
-	 * 
-	 * @return An instance of the object from the pool.
+	 * Borrow immediately, trying the controller at most once.
+	 * @throws LibObjectPoolerException if full, shut down or creation fails
 	 */
 	public T get() throws LibObjectPoolerException {
+		return borrow(false, 0);
+	}
 
-		// loop each existing object
-		for (T t : objectPool.keySet()) {
-
-			// get the object lock
-			LibObjectPoolerLock lock = objectPool.get(t);
-
-			// if not locked, lock it
-			if (!lock.isLocked() && lock.lock()) {
-
-				// return the locked object
-				return t;
-			}
-		}
-
-		try {
-
-			// return a new object
-			T t = create();
-			return t;
-
-		} catch (LibObjectPoolerBackoffException e) {
-
-			try {
-				Thread.sleep(e.getBackoffDelay());
-			} catch (InterruptedException ex) {
-			}
-			return get();
-		}
+	/** Wait up to 15 seconds for an object. */
+	public T getWait() throws LibObjectPoolerException {
+		return getWait(15000);
 	}
 
 	/**
-	 * Waits for an instance of a pooled object.
-	 * 
-	 * Uses default timeout (15s)
-	 * 
-	 * @return an instance of the pooled object
-	 * @throws LibObjectPoolerException failed to get object before timeout
+	 * Wait for a pooled object, including any creation retries.
+	 * A synchronous controller must enforce its own I/O timeout. A result
+	 * arriving after the deadline is never handed to the waiting caller.
+	 *
+	 * @param timeout wait budget in milliseconds
+	 * @return a locked object
+	 * @throws LibObjectPoolerException on timeout, interruption or shutdown
 	 */
-	public synchronized T getWait() throws LibObjectPoolerException {
-
-		return getWait(15 * 1000);
+	public T getWait(long timeout) throws LibObjectPoolerException {
+		if (timeout <= 0) {
+			throw new LibObjectPoolerException("failed to get object before timeout");
+		}
+		return borrow(true, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout));
 	}
 
-	/**
-	 * Waits for an instance of a pooled object.
-	 * 
-	 * @param timeout the time to wait
-	 * @return an instance of the pooled object
-	 * @throws LibObjectPoolerException failed to get object before timeout
-	 */
-	public synchronized T getWait(long timeout) throws LibObjectPoolerException {
+	private T borrow(boolean wait, long deadline) {
+		int failures = 0;
+		long retryAt = 0;
+		Exception lastFailure = null;
+		while (true) {
+			synchronized (this) {
+				if (!allowCreateNew) {
+					throw new LibObjectPoolerException("pool is shut down");
+				}
+				long now = System.nanoTime();
+				long remaining = deadline - now;
+				if (wait && remaining <= 0) {
+					throw new LibObjectPoolerException("failed to get object before timeout", lastFailure);
+				}
+				if (wait && Thread.currentThread().isInterrupted()) {
+					throw new LibObjectPoolerException("interrupted waiting for object");
+				}
+				for (Map.Entry<T, LibObjectPoolerLock> entry : objectPool.entrySet()) {
+					if (entry.getValue().lock()) {
+						return entry.getKey();
+					}
+				}
 
-		long timeEnd = (timeout + System.currentTimeMillis());
+				boolean full = objectPool.size() + creating >= maxPoolSize;
+				long delay = failures == 0 ? 0 : retryAt - now;
+				if (full || delay > 0) {
+					if (!wait) {
+						throw new LibObjectPoolerException("pool is at max capacity");
+					}
+					try {
+						TimeUnit.NANOSECONDS.timedWait(this, full ? remaining : Math.min(delay, remaining));
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						throw new LibObjectPoolerException("interrupted waiting for object", e);
+					}
+					continue;
+				}
+				creating++;
+			}
 
-		// wait for an object until timeout is reached
-		while (timeEnd > System.currentTimeMillis()) {
-
+			// The slot is reserved, but a slow factory must not block releases.
+			T created;
 			try {
-
-				return get();
+				created = controller.onCreate();
+				if (created == null) {
+					throw new IllegalStateException("controller returned null object");
+				}
+			} catch (Error e) {
+				finishCreation();
+				throw e;
 			} catch (Exception e) {
+				finishCreation();
+				if (!wait) {
+					throw new LibObjectPoolerException("failed to create object", e);
+				}
+				lastFailure = e;
+				long delay = new LibObjectPoolerBackoffException(++failures, 2.0, e).getBackoffDelay();
+				retryAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay);
+				continue;
+			}
 
-				try {
-
-					// release some cycles
-					Thread.sleep(1);
-				} catch (Exception ex) {
+			synchronized (this) {
+				finishCreation();
+				if (objectPool.containsKey(created)) {
+					throw new LibObjectPoolerException("controller returned an already pooled object");
+				}
+				if (allowCreateNew && objectPool.size() < maxPoolSize) {
+					LibObjectPoolerLock lock = new LibObjectPoolerLock();
+					if (wait && (deadline - System.nanoTime() <= 0 || Thread.currentThread().isInterrupted())) {
+						// Leave the late result idle for another borrower.
+						objectPool.put(created, lock);
+						continue;
+					}
+					lock.lock();
+					objectPool.put(created, lock);
+					return created;
 				}
 			}
+			dispose(created);
+			throw new LibObjectPoolerException("pool shut down or resized during creation");
 		}
+	}
 
-		throw new LibObjectPoolerException("failed to get object before timeout");
+	private synchronized void finishCreation() {
+		creating--;
+		notifyAll();
 	}
 
 	/**
@@ -149,7 +187,7 @@ public class LibObjectPooler<T> {
 	 * 
 	 * @return The number of objects currently in the pool.
 	 */
-	public int getPoolSize() {
+	public synchronized int getPoolSize() {
 
 		// get the current size of the object pool
 		return objectPool.size();
@@ -160,7 +198,7 @@ public class LibObjectPooler<T> {
 	 * 
 	 * @return The maximum number of objects allowed in the pool.
 	 */
-	public int getMaxPoolSize() {
+	public synchronized int getMaxPoolSize() {
 
 		// get the max size of the object pool
 		return maxPoolSize;
@@ -171,10 +209,11 @@ public class LibObjectPooler<T> {
 	 * 
 	 * @param maxPoolSize The maximum number of objects allowed in the pool.
 	 */
-	public void setMaxPoolSize(int maxPoolSize) {
+	public synchronized void setMaxPoolSize(int maxPoolSize) {
 
 		// set the max pool size
 		this.maxPoolSize = maxPoolSize;
+		notifyAll();
 	}
 
 	/**
@@ -189,20 +228,19 @@ public class LibObjectPooler<T> {
 			throw new IllegalArgumentException("cannot release null object");
 		}
 
-		synchronized (t) {
-
-			// get the lock for the provided object
+		synchronized (this) {
 			LibObjectPoolerLock lock = objectPool.get(t);
-			if (lock == null) {
-
-				// false if object is not pooled
+			if (lock == null || !lock.isLocked()) {
 				return false;
 			}
-
-			// return successful unlock
 			lock.unlock();
+			notifyAll();
+			if (allowCreateNew) {
+				return true;
+			}
+			objectPool.remove(t);
 		}
-
+		dispose(t);
 		return true;
 	}
 
@@ -211,7 +249,7 @@ public class LibObjectPooler<T> {
 	 * 
 	 * @return The number of objects in the pool that are currently locked.
 	 */
-	public int getNumLocked() {
+	public synchronized int getNumLocked() {
 
 		int locked = 0;
 		for (T t : objectPool.keySet()) {
@@ -231,7 +269,7 @@ public class LibObjectPooler<T> {
 	 * 
 	 * @return The age of the oldest object in the pool.
 	 */
-	public long getMaxAge() {
+	public synchronized long getMaxAge() {
 
 		long oldestLock = 0;
 
@@ -261,7 +299,7 @@ public class LibObjectPooler<T> {
 	 * @param maxAge Expire any objects which are older then the maximum allowable
 	 *               age.
 	 */
-	public void setMaxAge(long maxAge) {
+	public synchronized void setMaxAge(long maxAge) {
 
 		this.maxAge = maxAge;
 	}
@@ -271,7 +309,7 @@ public class LibObjectPooler<T> {
 	 * 
 	 * @return The maximum idle time of all objects in the pool.
 	 */
-	public long getMaxIdle() {
+	public synchronized long getMaxIdle() {
 
 		long oldestIdle = 0;
 
@@ -310,7 +348,7 @@ public class LibObjectPooler<T> {
 	 * @param timeoutIdle Expire any objects which have been idle for longer then
 	 *                    the maximum allowed time.
 	 */
-	public void setMaxIdleTime(long timeoutIdle) {
+	public synchronized void setMaxIdleTime(long timeoutIdle) {
 
 		this.timeoutIdle = timeoutIdle;
 	}
@@ -320,7 +358,7 @@ public class LibObjectPooler<T> {
 	 * 
 	 * @return The number of times the object has been locked.
 	 */
-	public long getMaxLockCount() {
+	public synchronized long getMaxLockCount() {
 
 		long maxCount = 0;
 
@@ -350,7 +388,7 @@ public class LibObjectPooler<T> {
 	 * @param maxLockCount Expire any objects which have been locked more then the
 	 *                     maximum allowable amount.
 	 */
-	public void setMaxLockCount(long maxLockCount) {
+	public synchronized void setMaxLockCount(long maxLockCount) {
 
 		this.maxLockCount = maxLockCount;
 	}
@@ -362,7 +400,7 @@ public class LibObjectPooler<T> {
 	 * @param maxLockTime Force expire objects which have been locked more then this
 	 *                    amount of time.
 	 */
-	public void setMaxLockTime(long maxLockTime) {
+	public synchronized void setMaxLockTime(long maxLockTime) {
 
 		this.maxLockTime = maxLockTime;
 	}
@@ -390,153 +428,73 @@ public class LibObjectPooler<T> {
 			throw new IllegalArgumentException("cannot destroy null object");
 		}
 
-		synchronized (t) {
-
-			// get the lock for the provided object
+		synchronized (this) {
 			LibObjectPoolerLock lock = objectPool.get(t);
-			if (lock == null) {
-
-				// false if object is not pooled
+			if (lock == null || (!force && lock.isLocked())) {
 				return false;
 			}
-
-			// check that it is not locked
-			if (!force && lock.isLocked()) {
-
-				return false;
-			}
-
-			// remove from map
 			objectPool.remove(t);
-
-			try {
-
-				// call implemented destroy
-				controller.onDestroy(t);
-			} catch (Exception | Error e) {
-
-				// bubble up the failure
-				throw new IllegalStateException("failed to destroy object", e);
-			}
+			notifyAll();
 		}
-
-		// return success
+		dispose(t);
 		return true;
 	}
 
-	/**
-	 * Request that all items in the pool be destroyed.
-	 * 
-	 * @return number of items destroyed
-	 */
-	public synchronized int destroyAll() {
-
-		int destroyed = 0;
-
-		// loop each existing object
-		for (T t : objectPool.keySet()) {
-
-			// destroy it
-			destroyed += destroy(t) ? 1 : 0;
+	private void dispose(T t) {
+		try {
+			controller.onDestroy(t);
+		} catch (Exception | Error e) {
+			throw new IllegalStateException("failed to destroy object", e);
 		}
+	}
 
-		// return the number destroyed
+	private synchronized ArrayList<T> snapshot() {
+		return new ArrayList<>(objectPool.keySet());
+	}
+
+	/** Destroy all idle objects. */
+	public int destroyAll() {
+		int destroyed = 0;
+		for (T t : snapshot()) {
+			if (destroy(t)) {
+				destroyed++;
+			}
+		}
 		return destroyed;
 	}
 
-	/**
-	 * Shutdown the pooler and destroy all objects.
-	 */
-	public synchronized void shutdown() {
-
-		// disallow new objects
-		allowCreateNew = false;
-
-		// stop the expire timer
-		expireTimer.cancel();
-
-		// destroy all existing
+	/** Stop checkouts. Active objects are disposed when released. */
+	public void shutdown() {
+		synchronized (this) {
+			allowCreateNew = false;
+			expireTimer.cancel();
+			notifyAll();
+		}
 		destroyAll();
 	}
 
-	/**
-	 * Destroy expired objects; this is called on a scheduled interval.
-	 */
-	public synchronized void destroyExpiredObjects() {
-
-		// loop each object
-		for (T t : objectPool.keySet()) {
-
-			// get the lock
-			LibObjectPoolerLock lock = objectPool.get(t);
-			boolean locked = lock.isLocked();
-
-			// calculate expiration times
-			long timeNow = System.currentTimeMillis();
-			long timeIdle = (lock.getLastLocked() + timeoutIdle);
-			long timeExpires = (lock.getCreated() + maxAge);
-			long timeKill = (lock.getLastLocked() + maxLockTime);
-
-			// check if past expiration timers for idle / age
-			boolean isExpiredIdle = ((timeoutIdle > 0) && (timeNow > timeIdle));
-			boolean isExpiredAge = ((maxAge > 0) && (timeNow > timeExpires));
-			boolean isExpired = (isExpiredIdle || isExpiredAge);
-
-			// check if max lock count enabled and maximum locks reached
-			boolean hitMaxLocks = ((maxLockCount > 0) && (lock.getLockCount() > maxLockCount));
-
-			// kill if max lock enabled and locked for too long
-			boolean killable = ((maxLockTime > 0) && (locked) && (timeNow > timeKill));
-
-			// determine if should be destroyed
-			boolean destroy = (killable || isExpired || hitMaxLocks);
-
-			// destroy the object
-			if (destroy) {
-
-				// attempt to destroy
-				destroy(t, killable);
+	/** Check expiry and remove atomically with respect to checkout. */
+	public void destroyExpiredObjects() {
+		for (T t : snapshot()) {
+			synchronized (this) {
+				LibObjectPoolerLock lock = objectPool.get(t);
+				if (lock == null || !isExpired(lock)) {
+					continue;
+				}
+				objectPool.remove(t);
+				notifyAll();
 			}
+			dispose(t);
 		}
 	}
 
-	/**
-	 * Create a new object instance.
-	 * 
-	 * @return The object.
-	 * @throws LibObjectPoolerBackoffException
-	 */
-	private T create() throws LibObjectPoolerException, LibObjectPoolerBackoffException {
-
-		// return null if the pool is full
-		if (getPoolSize() >= maxPoolSize) {
-			throw new LibObjectPoolerException("pool is at max capacity");
+	private boolean isExpired(LibObjectPoolerLock lock) {
+		long now = System.currentTimeMillis();
+		if (lock.isLocked()) {
+			return maxLockTime > 0 && now - lock.getLastLocked() > maxLockTime;
 		}
-
-		if (!allowCreateNew) {
-			throw new LibObjectPoolerException("pool is not allowing new objects");
-		}
-
-		try {
-
-			// create a new object
-			T t = controller.onCreate();
-
-			if (t == null) {
-				throw new IllegalArgumentException("controller returned null object");
-			}
-
-			// reset backoff counter
-			backoffCount = 0;
-
-			// add to pool
-			objectPool.put(t, new LibObjectPoolerLock());
-
-			// return the object
-			return t;
-		} catch (Exception e) {
-
-			throw new LibObjectPoolerBackoffException((++backoffCount), 2.0, e);
-		}
+		return (timeoutIdle > 0 && now - lock.getLastLocked() > timeoutIdle)
+				|| (maxAge > 0 && now - lock.getCreated() > maxAge)
+				|| (maxLockCount > 0 && lock.getLockCount() > maxLockCount);
 	}
 }
