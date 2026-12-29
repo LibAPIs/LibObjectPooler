@@ -17,4 +17,8 @@ public class LibObjectPoolerException extends RuntimeException {
 	public LibObjectPoolerException(String message) {
 		super(message);
 	}
+
+	public LibObjectPoolerException(String message, Throwable cause) {
+		super(message, cause);
+	}
 }
