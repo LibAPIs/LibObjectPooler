@@ -11,12 +11,15 @@ public class LibObjectPoolerBackoffException extends Exception {
 
 	private static final int backoffMaxCount = 100;
 
+	/** Retry count capped at 100. */
 	private final double backoffCount;
+	/** Exponent applied to the retry count when calculating the delay. */
 	private final double backoffMultiplier;
+	/** Failure that triggered the retry delay. */
 	private final Throwable backoffReason;
 
 	/**
-	 * Instantiate a new backoff execption.
+	 * Instantiate a new backoff exception.
 	 * 
 	 * @param count      number of backoffs received
 	 * @param multiplier multiplier for the backoff
@@ -53,7 +56,7 @@ public class LibObjectPoolerBackoffException extends Exception {
 	/**
 	 * Returns the requested backoff delay
 	 * 
-	 * @return backoff delay
+	 * @return backoff delay in milliseconds
 	 */
 	public long getBackoffDelay() {
 

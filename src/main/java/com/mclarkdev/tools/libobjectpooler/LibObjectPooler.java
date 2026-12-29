@@ -66,14 +66,22 @@ public class LibObjectPooler<T> {
 	}
 
 	/**
-	 * Borrow immediately, trying the controller at most once.
+	 * Borrows without waiting for capacity. If necessary, calls the controller
+	 * synchronously at most once to create an object.
+	 *
+	 * @return a locked object to return with {@link #release(Object)}
 	 * @throws LibObjectPoolerException if full, shut down or creation fails
 	 */
 	public T get() throws LibObjectPoolerException {
 		return borrow(false, 0);
 	}
 
-	/** Wait up to 15 seconds for an object. */
+	/**
+	 * Borrows with the 15-second wait budget described by {@link #getWait(long)}.
+	 *
+	 * @return a locked object to return with {@link #release(Object)}
+	 * @throws LibObjectPoolerException on timeout, interruption, shutdown or invalid creation
+	 */
 	public T getWait() throws LibObjectPoolerException {
 		return getWait(15000);
 	}
@@ -265,9 +273,9 @@ public class LibObjectPooler<T> {
 	}
 
 	/**
-	 * Get the current max object age.
-	 * 
-	 * @return The age of the oldest object in the pool.
+	 * Measures age from creation of each pool entry, including checked-out entries.
+	 *
+	 * @return age of the oldest entry in milliseconds, or zero for an empty pool
 	 */
 	public synchronized long getMaxAge() {
 
@@ -294,10 +302,9 @@ public class LibObjectPooler<T> {
 	}
 
 	/**
-	 * Set the maximum allowed age of an object.
-	 * 
-	 * @param maxAge Expire any objects which are older then the maximum allowable
-	 *               age.
+	 * Sets the age limit checked on unlocked entries during expiry scans.
+	 *
+	 * @param maxAge milliseconds from entry creation, or a nonpositive value to disable
 	 */
 	public synchronized void setMaxAge(long maxAge) {
 
@@ -305,9 +312,11 @@ public class LibObjectPooler<T> {
 	}
 
 	/**
-	 * Get the current max object idle time.
-	 * 
-	 * @return The maximum idle time of all objects in the pool.
+	 * Measures elapsed time since the last successful checkout of each unlocked
+	 * object. Time spent checked out counts because release leaves the timestamp
+	 * unchanged. Locked and never-borrowed entries are excluded.
+	 *
+	 * @return largest elapsed time in milliseconds, or zero if none qualify
 	 */
 	public synchronized long getMaxIdle() {
 
@@ -343,10 +352,11 @@ public class LibObjectPooler<T> {
 	}
 
 	/**
-	 * Set the maximum allowed object idle time.
-	 * 
-	 * @param timeoutIdle Expire any objects which have been idle for longer then
-	 *                    the maximum allowed time.
+	 * Expires unlocked entries when the time since checkout exceeds this limit
+	 * at an expiry scan. Release does not restart the clock. For entries never
+	 * checked out the last-lock timestamp is zero, so they can expire on the first scan.
+	 *
+	 * @param timeoutIdle milliseconds since checkout, or a nonpositive value to disable
 	 */
 	public synchronized void setMaxIdleTime(long timeoutIdle) {
 
@@ -394,11 +404,9 @@ public class LibObjectPooler<T> {
 	}
 
 	/**
-	 * Set the maximum amount of time an object can remain locked before being
-	 * forcibly destroyed.
-	 * 
-	 * @param maxLockTime Force expire objects which have been locked more then this
-	 *                    amount of time.
+	 * Allows an expiry scan to destroy an object still checked out beyond this limit.
+	 *
+	 * @param maxLockTime milliseconds since checkout, or a nonpositive value to disable
 	 */
 	public synchronized void setMaxLockTime(long maxLockTime) {
 
@@ -417,10 +425,13 @@ public class LibObjectPooler<T> {
 	}
 
 	/**
-	 * Destroy a pooled object, optionally with force.
-	 * 
-	 * @param t The object.
-	 * @return Returns true if the object was destroyed from the pool.
+	 * Removes an entry and asks the controller to dispose of it.
+	 *
+	 * @param t pooled instance
+	 * @param force whether to remove an object even while checked out
+	 * @return {@code false} if absent or protected by its lock, otherwise {@code true}
+	 * @throws IllegalArgumentException if the object is null
+	 * @throws IllegalStateException if disposal fails
 	 */
 	public boolean destroy(T t, boolean force) {
 
@@ -452,7 +463,11 @@ public class LibObjectPooler<T> {
 		return new ArrayList<>(objectPool.keySet());
 	}
 
-	/** Destroy all idle objects. */
+	/**
+	 * Attempts to destroy each entry in a snapshot, skipping locked objects.
+	 *
+	 * @return number of objects destroyed
+	 */
 	public int destroyAll() {
 		int destroyed = 0;
 		for (T t : snapshot()) {
