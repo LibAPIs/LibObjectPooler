@@ -18,6 +18,12 @@ public class LibObjectPoolerException extends RuntimeException {
 		super(message);
 	}
 
+	/**
+	 * Preserves the underlying failure with a pool-specific explanation.
+	 *
+	 * @param message detail message
+	 * @param cause original failure
+	 */
 	public LibObjectPoolerException(String message, Throwable cause) {
 		super(message, cause);
 	}

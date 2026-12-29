@@ -73,7 +73,7 @@ public class LibObjectPoolerLock {
 	/**
 	 * Get the time the lock was last locked.
 	 * 
-	 * @return time last locked
+	 * @return time of the last successful lock in milliseconds since the Unix epoch, or zero before the first lock
 	 */
 	public long getLastLocked() {
 
